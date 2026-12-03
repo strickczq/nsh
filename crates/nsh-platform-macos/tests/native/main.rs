@@ -189,6 +189,9 @@ fn main() {
             } else if std::env::var_os("NSH_MENU_LABELS_CHECK_ONLY").is_some() {
                 window_press::run();
                 menu_labels::run();
+            } else if std::env::var_os("NSH_MENU_ADDED_KEYS_CHECK_ONLY").is_some() {
+                window_press::run();
+                menu_labels::run_added_menu_keys();
             } else if std::env::var_os("NSH_MENU_LIFETIME_CHECK_ONLY").is_some() {
                 window_press::run();
                 menu_lifetime::run();

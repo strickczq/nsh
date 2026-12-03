@@ -1594,8 +1594,16 @@ pub(crate) fn menu(
                 }
             }
             MenuItem::Action(action) => {
-                let (key, mask) = action
+                // A role with no shortcut of its own takes the platform's,
+                // as the standard bar's items do ([`role_item`]): the menus
+                // NSH completes an app's bar with ([`nsh_core::desktop::menu_bar`])
+                // are roles alone. Without its key the item is listed but the
+                // system key that chooses it (Command+V, …) reaches nothing
+                // once the app's bar replaces the one AppKit had.
+                let shortcut = action
                     .shortcut
+                    .or_else(|| action.role.and_then(|role| role.shortcut(true)));
+                let (key, mask) = shortcut
                     .as_ref()
                     .map(key_equivalent)
                     .unwrap_or_else(|| (String::new(), NSEventModifierFlags::empty()));
@@ -1615,7 +1623,7 @@ pub(crate) fn menu(
                         &NSString::from_str(&key),
                     )
                 };
-                if action.shortcut.is_some() {
+                if shortcut.is_some() {
                     ns.setKeyEquivalentModifierMask(mask);
                 }
                 if selector == Some(sel!(menuItemChosen:)) {

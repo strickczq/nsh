@@ -16,8 +16,8 @@ use nsh_platform_macos as platform;
 use platform::{
     objc2::{MainThreadMarker, MainThreadOnly, sel},
     objc2_app_kit::{
-        NSAccessibility, NSApplication, NSBackingStoreType, NSMenu, NSView, NSWindow,
-        NSWindowStyleMask,
+        NSAccessibility, NSApplication, NSBackingStoreType, NSEventModifierFlags, NSMenu, NSView,
+        NSWindow, NSWindowStyleMask,
     },
     objc2_foundation::{NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString},
 };
@@ -96,6 +96,23 @@ fn titles(mtm: MainThreadMarker) -> (Option<String>, Option<String>) {
     (title_of(&menu, sel!(copy:)), title_of(&menu, sel!(paste:)))
 }
 
+/// The key equivalent of the item of `menu`'s submenus whose action is
+/// `action`: its key and the modifiers held with it.
+fn shortcut_of(
+    menu: &NSMenu,
+    action: platform::objc2::runtime::Sel,
+) -> Option<(String, NSEventModifierFlags)> {
+    menu.itemArray().iter().find_map(|item| {
+        if item.action() == Some(action) {
+            return Some((
+                item.keyEquivalent().to_string(),
+                item.keyEquivalentModifierMask(),
+            ));
+        }
+        item.submenu().and_then(|sub| shortcut_of(&sub, action))
+    })
+}
+
 /// Runs the main run loop until `done` holds, for at most 5 s.
 fn until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -136,6 +153,15 @@ pub(super) fn run() {
     until("the app's menu", || {
         titles(mtm) == (Some("Copy".into()), Some("Paste".into()))
     });
+    // A role alone still answers the system key that chooses it: the app's
+    // bar replaced the one AppKit had, so Command+V reaches no other item.
+    let bar = app.mainMenu().unwrap();
+    let (paste_key, paste_mods) = shortcut_of(&bar, sel!(paste:)).expect("the Edit menu's Paste");
+    assert_eq!(paste_key, "v");
+    assert!(paste_mods.contains(NSEventModifierFlags::Command));
+    let (copy_key, copy_mods) = shortcut_of(&bar, sel!(copy:)).expect("the Edit menu's Copy");
+    assert_eq!(copy_key, "c");
+    assert!(copy_mods.contains(NSEventModifierFlags::Command));
     LANGUAGE.store(1, Ordering::SeqCst);
     until("the Japanese label", || {
         titles(mtm) == (Some("コピー".into()), Some("ペースト".into()))
@@ -166,6 +192,62 @@ pub(super) fn run() {
         "menu labels: locale changes relabel the owning surface without replacing another's menu"
     );
     other.stop();
+    surface.stop();
+    app.setMainMenu(saved_menu.as_deref());
+    window.close();
+}
+
+/// A bar of the app's own menus alone: NSH adds the Edit menu, its roles
+/// items with no shortcut of their own.
+#[component]
+fn AppBarOnly() -> impl IntoElement {
+    set_application_menu(vec![MenuItem::submenu("File", [MenuItem::new("New")])]);
+    view().flex_1()
+}
+
+/// The Edit menu NSH adds to an app's bar answers the system's keys: its
+/// roles are items alone ([`nsh_core::desktop::menu_bar`]), so each takes the
+/// platform's shortcut. Without it Command+V reaches no item once the app's
+/// bar replaced the one AppKit had.
+// `AppOptions` is non-exhaustive: its fields are set after `default()`.
+#[allow(clippy::field_reassign_with_default)]
+pub(super) fn run_added_menu_keys() {
+    let mtm = MainThreadMarker::new().unwrap();
+    let app = NSApplication::sharedApplication(mtm);
+    let saved_menu = app.mainMenu();
+    // SAFETY: The window is created on the process main thread.
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            NSRect::new(NSPoint::new(700.0, 300.0), NSSize::new(300.0, 200.0)),
+            NSWindowStyleMask::Titled,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    // SAFETY: This scope retains the window until after it closes.
+    unsafe {
+        window.setReleasedWhenClosed(false);
+    }
+    let mut options = platform::AppOptions::default();
+    options.size = (300, 200);
+    let surface = platform::AppView::new(mtm, options);
+    window.setContentView(Some(&surface.view()));
+    surface.load(platform::App::Rust(platform::Root::of::<AppBarOnly>()));
+    until("the Edit menu NSH adds", || {
+        app.mainMenu()
+            .and_then(|menu| shortcut_of(&menu, sel!(paste:)))
+            .is_some()
+    });
+    let bar = app.mainMenu().unwrap();
+    let (paste_key, paste_mods) = shortcut_of(&bar, sel!(paste:)).expect("the Edit menu's Paste");
+    assert_eq!(paste_key, "v");
+    assert!(paste_mods.contains(NSEventModifierFlags::Command));
+    let (copy_key, copy_mods) = shortcut_of(&bar, sel!(copy:)).expect("the Edit menu's Copy");
+    assert_eq!(copy_key, "c");
+    assert!(copy_mods.contains(NSEventModifierFlags::Command));
+
+    println!("menu added keys: the Edit menu NSH adds answers Command+V and Command+C");
     surface.stop();
     app.setMainMenu(saved_menu.as_deref());
     window.close();
