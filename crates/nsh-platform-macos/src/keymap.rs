@@ -20,6 +20,7 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use nsh_core::{
     EventKind, EventPayload, PayloadValue, ROOT_ID,
+    desktop::MenuRole,
     keymap::{Key, Keymap, Keystroke, Modifiers},
     platform::Os,
 };
@@ -78,21 +79,12 @@ pub(crate) fn pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     };
     // Before a binding acts: the focus it moves shows (`focus-visible:`).
     surface.control(|c| c.set_input_modality(nsh_core::platform::InputModality::Keyboard));
-    let own = root.ns() != surface.root.ns();
-    let window_root = root.id();
-    if crate::window::blocked(surface, own.then_some(&root)) {
-        return false;
-    }
-    crate::input::enter(surface, own.then_some(root));
-    let Some(editing) = editing(surface, &window) else {
-        return false;
-    };
-    if composing(&window) {
-        return false;
-    }
     // Return and Space on a focused control fire only the focus' own
     // bindings; else the control takes them (`input::key`).
-    let control = crate::input::control_activation_target(surface, event).is_some();
+    let control = || crate::input::control_activation_target(surface, event).is_some();
+    let Some((window_root, focus)) = focus_in(surface, &window, root, control) else {
+        return false;
+    };
     let Some(keystroke) = keystroke(event) else {
         return false;
     };
@@ -100,13 +92,6 @@ pub(crate) fn pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     if cfg!(feature = "dev") && keystroke.reloads(Os::MacOs) {
         return false;
     }
-    // Only the bindings of the window the key is in (and JS's) take it.
-    // A focus a dialog covers has no keys of its own: the dialog's take
-    // them.
-    let mut focus = nsh_core::keymap::KeyFocus::default();
-    focus.editing = editing;
-    focus.control = control;
-    focus.covered = crate::input::focus_covered(surface);
     let found = table.find_with(window_root, keystroke, focus, event.isARepeat());
     if let Some(id) = found.fired() {
         surface.event(
@@ -116,6 +101,86 @@ pub(crate) fn pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
         );
     }
     found.consumed()
+}
+
+/// Whether a consuming binding of `role`'s standard shortcut matches where
+/// the keyboard focus is in `window`, reporting it when `run` is true.
+///
+/// Pass-through bindings (`KeyMatch::Notify`) do not claim the menu command:
+/// e.g. `RichEditor` lets Command+C pass through when its selection is empty
+/// so Copy falls through to text selected around it, or stays disabled.
+pub(crate) fn menu_command(
+    surface: &Rc<Surface>,
+    window: &NSWindow,
+    role: MenuRole,
+    run: bool,
+) -> bool {
+    let Some(table) = surface.keymap.table.borrow().clone() else {
+        return false;
+    };
+    let Some(stroke) = menu_keystroke(role) else {
+        return false;
+    };
+    let Some(root) = crate::window::root_in(surface, window) else {
+        return false;
+    };
+    let Some((window_root, focus)) = focus_in(surface, window, root, || false) else {
+        return false;
+    };
+    let found = table.find_with(window_root, stroke, focus, false);
+    if !found.consumed() {
+        return false;
+    }
+    if run && let Some(id) = found.fired() {
+        surface.event(
+            ROOT_ID,
+            EventKind::KeyCommand,
+            EventPayload::Value(PayloadValue::Number(id as f64)),
+        );
+    }
+    true
+}
+
+/// The keystroke of a menu role's standard shortcut on macOS.
+fn menu_keystroke(role: MenuRole) -> Option<Keystroke> {
+    let shortcut = role.shortcut(true)?;
+    let nsh_core::desktop::Key::Char(c) = shortcut.key else {
+        return None;
+    };
+    Some(Keystroke {
+        modifiers: Modifiers {
+            ctrl: shortcut.ctrl,
+            alt: shortcut.alt,
+            shift: shortcut.shift,
+            cmd: shortcut.meta,
+            alt_graph: false,
+        },
+        key: Key::Char(c),
+    })
+}
+
+/// The window root and focus state for matching bindings in `window`.
+fn focus_in(
+    surface: &Rc<Surface>,
+    window: &NSWindow,
+    root: crate::view::NshView,
+    control: impl FnOnce() -> bool,
+) -> Option<(nsh_core::NodeId, nsh_core::keymap::KeyFocus)> {
+    let own = root.ns() != surface.root.ns();
+    let window_root = root.id();
+    if crate::window::blocked(surface, own.then_some(&root)) {
+        return None;
+    }
+    crate::input::enter(surface, own.then_some(root));
+    let editing = editing(surface, window)?;
+    if composing(window) {
+        return None;
+    }
+    let mut focus = nsh_core::keymap::KeyFocus::default();
+    focus.editing = editing;
+    focus.control = control();
+    focus.covered = crate::input::focus_covered(surface);
+    Some((window_root, focus))
 }
 
 /// Whether an input method is composing in the focused input client (it has
@@ -271,6 +336,23 @@ pub(crate) fn function_key_code(n: u8) -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn menu_role_keystrokes_match_parsed_bindings() {
+        use nsh_core::{desktop::MenuRole, keymap::Keystroke, platform::Os};
+        for (role, keys) in [
+            (MenuRole::Copy, "mod+c"),
+            (MenuRole::Cut, "mod+x"),
+            (MenuRole::Paste, "mod+v"),
+            (MenuRole::SelectAll, "mod+a"),
+            (MenuRole::Undo, "mod+z"),
+            (MenuRole::Redo, "mod+shift+z"),
+        ] {
+            let bound = Keystroke::parse(keys, Os::MacOs).unwrap();
+            assert_eq!(super::menu_keystroke(role), Some(bound), "{role:?}");
+        }
+        assert_eq!(super::menu_keystroke(MenuRole::About), None);
+    }
+
     #[test]
     fn function_keys() {
         assert_eq!(super::function_key(122), Some(1));

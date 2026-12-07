@@ -1478,14 +1478,43 @@ macro_rules! define_text_view {
 
                 $($methods)*
 
-                /// The Edit menu's Copy (Cmd+C): the editor's own selection,
-                /// else the text selected around the input while it keeps
-                /// the focus (a chat's messages above its composer).
+                /// The Edit menu's Copy (Cmd+C): a consuming binding of the
+                /// focused editor (e.g. `RichEditor`), else the text selected
+                /// around the input, else the `NSTextView`'s own selection.
                 #[unsafe(method(copy:))]
                 fn copy(&self, sender: Option<&AnyObject>) {
-                    if !copies_selection_around(self, $surface(self)) {
+                    let surface = $surface(self);
+                    if menu_binding(self, surface.clone(), nsh_core::desktop::MenuRole::Copy, true) {
+                        return;
+                    }
+                    if !copies_selection_around(self, surface) {
                         // SAFETY: NSTextView's own method.
                         let _: () = unsafe { msg_send![super(self), copy: sender] };
+                    }
+                }
+
+                /// The Edit menu's Cut (Cmd+X): a consuming binding of the
+                /// focused editor, else the `NSTextView`'s own cut.
+                #[unsafe(method(cut:))]
+                fn cut(&self, sender: Option<&AnyObject>) {
+                    if !menu_binding(self, $surface(self), nsh_core::desktop::MenuRole::Cut, true) {
+                        // SAFETY: NSTextView's own method.
+                        let _: () = unsafe { msg_send![super(self), cut: sender] };
+                    }
+                }
+
+                /// The Edit menu's Select All (Cmd+A): a consuming binding of
+                /// the focused editor, else the `NSTextView`'s own selection.
+                #[unsafe(method(selectAll:))]
+                fn select_all(&self, sender: Option<&AnyObject>) {
+                    if !menu_binding(
+                        self,
+                        $surface(self),
+                        nsh_core::desktop::MenuRole::SelectAll,
+                        true,
+                    ) {
+                        // SAFETY: NSTextView's own method.
+                        let _: () = unsafe { msg_send![super(self), selectAll: sender] };
                     }
                 }
 
@@ -1707,16 +1736,22 @@ define_text_view!(
         }
 
         /// Paste is offered for any pasteboard type while the app listens;
-        /// Copy for text selected around the input.
+        /// Copy, Cut and Select All when a consuming binding claims them;
+        /// Copy also for text selected around the input.
         #[unsafe(method(validateUserInterfaceItem:))]
         fn validate(&self, item: &ProtocolObject<dyn NSValidatedUserInterfaceItem>,
         ) -> objc2::runtime::Bool {
-            if item.action() == Some(sel!(paste:)) && self.ivars().get().is_some_and(Ctx::pastes_more) {
+            let action = item.action();
+            if action == Some(sel!(paste:)) && self.ivars().get().is_some_and(Ctx::pastes_more) {
                 return objc2::runtime::Bool::YES;
             }
-            if item.action() == Some(sel!(copy:))
-                && copy_falls_through(self, area_surface(self).as_deref())
+            let surface = area_surface(self);
+            if let Some(role) = edit_menu_role(action)
+                && menu_binding(self, surface.clone(), role, false)
             {
+                return objc2::runtime::Bool::YES;
+            }
+            if action == Some(sel!(copy:)) && copy_falls_through(self, surface.as_deref()) {
                 return objc2::runtime::Bool::YES;
             }
             // SAFETY: NSTextView's own method.
@@ -1809,6 +1844,31 @@ fn pastes_for_events(events: nsh_core::EventMask, pasteboard: &NSPasteboard) -> 
 /// The surface of text area `area`, for its drags.
 fn area_surface(area: &TextArea) -> Option<Rc<Surface>> {
     area.ivars().get()?.surface.upgrade()
+}
+
+/// The Edit menu role handled by a focused custom editor's key bindings.
+fn edit_menu_role(action: Option<Sel>) -> Option<nsh_core::desktop::MenuRole> {
+    use nsh_core::desktop::MenuRole;
+    match action {
+        Some(a) if a == sel!(copy:) => Some(MenuRole::Copy),
+        Some(a) if a == sel!(cut:) => Some(MenuRole::Cut),
+        Some(a) if a == sel!(selectAll:) => Some(MenuRole::SelectAll),
+        _ => None,
+    }
+}
+
+/// Whether a consuming key binding for `role` handles the Edit menu command
+/// while `text_view` is focused (e.g. a hidden input sink for `RichEditor`).
+fn menu_binding(
+    text_view: &NSTextView,
+    surface: Option<Rc<Surface>>,
+    role: nsh_core::desktop::MenuRole,
+    run: bool,
+) -> bool {
+    let (Some(surface), Some(window)) = (surface, text_view.window()) else {
+        return false;
+    };
+    crate::keymap::menu_command(&surface, &window, role, run)
 }
 
 /// Whether a copy in `text_view` takes the text selected in `surface`
@@ -2042,16 +2102,22 @@ define_text_view!(
         }
 
         /// Paste is offered for any pasteboard type while the app listens;
-        /// Copy for text selected around the input.
+        /// Copy, Cut and Select All when a consuming binding claims them;
+        /// Copy also for text selected around the input.
         #[unsafe(method(validateUserInterfaceItem:))]
         fn validate(&self, item: &ProtocolObject<dyn NSValidatedUserInterfaceItem>,
         ) -> objc2::runtime::Bool {
-            if item.action() == Some(sel!(paste:)) && field_ctx(self).is_some_and(|cx| cx.pastes_more()) {
+            let action = item.action();
+            if action == Some(sel!(paste:)) && field_ctx(self).is_some_and(|cx| cx.pastes_more()) {
                 return objc2::runtime::Bool::YES;
             }
-            if item.action() == Some(sel!(copy:))
-                && copy_falls_through(self, editor_surface(self).as_deref())
+            let surface = editor_surface(self);
+            if let Some(role) = edit_menu_role(action)
+                && menu_binding(self, surface.clone(), role, false)
             {
+                return objc2::runtime::Bool::YES;
+            }
+            if action == Some(sel!(copy:)) && copy_falls_through(self, surface.as_deref()) {
                 return objc2::runtime::Bool::YES;
             }
             // SAFETY: NSTextView's own method.

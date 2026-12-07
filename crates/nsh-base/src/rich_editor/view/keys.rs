@@ -27,6 +27,10 @@ pub(crate) struct KeySpec {
     /// elsewhere): with nothing selected in the editor it goes on to the
     /// platform, which copies what is selected around the editor.
     pub(crate) copy: bool,
+    /// The platform's Cut (Command+X on Apple keyboards, Control+X elsewhere):
+    /// with nothing selected or while read-only it passes through so the Edit
+    /// menu disables Cut.
+    pub(crate) cut: bool,
 }
 
 /// Named keys: `nsh/keymap`'s name, the web's, whether held ones repeat.
@@ -71,7 +75,7 @@ pub(crate) fn key_table() -> Vec<KeySpec> {
             cmd: bits & 8 != 0,
         })
         .collect();
-    let mut push = |keystroke: String, event: KeyEvent, repeat: bool, copy: bool| {
+    let mut push = |keystroke: String, event: KeyEvent, repeat: bool, copy: bool, cut: bool| {
         // Keys the platform keeps (Command+Q, ...) cannot be bound.
         match Keystroke::parse_with(&keystroke, apple) {
             Ok(parsed) if parsed.reserved(os).is_none() => out.push(KeySpec {
@@ -79,13 +83,20 @@ pub(crate) fn key_table() -> Vec<KeySpec> {
                 event,
                 repeat,
                 copy,
+                cut,
             }),
             _ => {}
         }
     };
     for (name, key, repeat) in NAMED {
         for m in &combos {
-            push(keystroke(*m, name), event(key, *m, apple), *repeat, false);
+            push(
+                keystroke(*m, name),
+                event(key, *m, apple),
+                *repeat,
+                false,
+                false,
+            );
         }
     }
     for c in CHARS.chars() {
@@ -106,6 +117,7 @@ pub(crate) fn key_table() -> Vec<KeySpec> {
                 event(&key, *m, apple),
                 false,
                 c == 'c' && plain_mod,
+                c == 'x' && plain_mod,
             );
         }
     }

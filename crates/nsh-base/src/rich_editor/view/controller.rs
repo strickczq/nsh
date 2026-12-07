@@ -449,7 +449,10 @@ impl Rv {
             if !rv.focused.get() {
                 return;
             }
-            for spec in keys::key_table().into_iter().filter(|spec| !spec.copy) {
+            for spec in keys::key_table()
+                .into_iter()
+                .filter(|spec| !spec.copy && !spec.cut)
+            {
                 let rv = rv.clone();
                 let event = spec.event.clone();
                 on_key_with(
@@ -464,23 +467,28 @@ impl Rv {
                 );
             }
         });
-        // Copy, bound again as the selection empties or fills: with nothing
-        // selected in the editor the key also goes on to the platform, whose
-        // Copy takes what is selected around it (a chat's messages above its
-        // composer, which keeps the focus while they are selected), as an
-        // `Input`'s does. Plugins still hear it.
+        // Copy and Cut, bound again as the selection or editability changes:
+        // with nothing selected, Copy also goes on to the platform (which
+        // copies text selected around the editor) and Cut stays disabled in
+        // the Edit menu. Plugins still hear both.
         let rv = self.clone();
-        let copy_keys: Vec<keys::KeySpec> = keys::key_table()
+        let selection_keys: Vec<keys::KeySpec> = keys::key_table()
             .into_iter()
-            .filter(|spec| spec.copy)
+            .filter(|spec| spec.copy || spec.cut)
             .collect();
         effect(move || {
             if !rv.focused.get() {
                 return;
             }
             rv.sel_rev.get();
-            let empty = untracked(|| rv.session.state().selection().empty());
-            for spec in &copy_keys {
+            let editable_prop = rv.props.editable.get();
+            let (empty, editable) = untracked(|| {
+                (
+                    rv.session.state().selection().empty(),
+                    editable_prop && rv.editable(),
+                )
+            });
+            for spec in &selection_keys {
                 let rv = rv.clone();
                 let event = spec.event.clone();
                 on_key_with(
@@ -488,7 +496,7 @@ impl Rv {
                     KeyOptions {
                         when: When::Always,
                         for_focus: true,
-                        pass_through: empty,
+                        pass_through: empty || (spec.cut && !editable),
                         ..Default::default()
                     },
                     move |_| rv.key(&event),

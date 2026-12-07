@@ -53,6 +53,8 @@ mod input_baseline;
 #[cfg(target_os = "macos")]
 mod input_clip;
 #[cfg(target_os = "macos")]
+mod input_edit_menu;
+#[cfg(target_os = "macos")]
 mod input_focus;
 #[cfg(target_os = "macos")]
 mod input_hidden;
@@ -231,6 +233,8 @@ fn main() {
                 image_placeholder::run();
             } else if std::env::var_os("NSH_INPUT_CLIP_CHECK_ONLY").is_some() {
                 input_clip::run();
+            } else if std::env::var_os("NSH_INPUT_EDIT_MENU_CHECK_ONLY").is_some() {
+                input_edit_menu::run();
             } else if std::env::var_os("NSH_INPUT_PRESS_CHECK_ONLY").is_some() {
                 input_press::run();
             } else if std::env::var_os("NSH_INPUT_RESTYLE_CHECK_ONLY").is_some() {
@@ -348,6 +352,7 @@ fn main() {
                 input_hidden::run();
                 input_tab_stops::run();
                 input_clip::run();
+                input_edit_menu::run();
                 image_natural_size::run();
                 image_placeholder::run();
                 fitting_input::run();
