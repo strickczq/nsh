@@ -642,6 +642,68 @@ fn os_version() -> (u16, u16) {
     })
 }
 
+/// Puts `text` and, when given, `html` on `pasteboard`.
+///
+/// AppKit and WebKit receivers decode `public.html` as Latin-1 / MacRoman when
+/// it omits a charset declaration, corrupting non-ASCII text.
+pub(crate) fn write_pasteboard_item(
+    pasteboard: &NSPasteboard,
+    text: &str,
+    html: Option<&str>,
+) -> bool {
+    pasteboard.clearContents();
+    // SAFETY: immutable AppKit constants.
+    let (string, kind_html) = unsafe { (NSPasteboardTypeString, NSPasteboardTypeHTML) };
+    let mut written = pasteboard.setString_forType(&NSString::from_str(text), string);
+    if let Some(html) = html {
+        let html = pasteboard_html(html);
+        written &= pasteboard.setString_forType(&NSString::from_str(&html), kind_html);
+    }
+    written
+}
+
+/// Ensures HTML placed on `NSPasteboardTypeHTML` declares UTF-8.
+fn pasteboard_html(html: &str) -> std::borrow::Cow<'_, str> {
+    if declares_charset(html) {
+        return std::borrow::Cow::Borrowed(html);
+    }
+    let trimmed = html.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    if (lower.starts_with("<!doctype") || lower.starts_with("<html"))
+        && let Some(pos) = lower.find("<head")
+        && let Some(rel_end) = lower[pos..].find('>')
+    {
+        let offset = html.len() - trimmed.len() + pos + rel_end + 1;
+        let mut out = String::with_capacity(html.len() + 22);
+        out.push_str(&html[..offset]);
+        out.push_str("<meta charset=\"utf-8\">");
+        out.push_str(&html[offset..]);
+        return std::borrow::Cow::Owned(out);
+    }
+    std::borrow::Cow::Owned(format!("<meta charset=\"utf-8\">{html}"))
+}
+
+/// Whether `html` declares a charset in a `<meta>` tag within its leading 1 KiB.
+fn declares_charset(html: &str) -> bool {
+    let mut end = html.len().min(1024);
+    while !html.is_char_boundary(end) {
+        end -= 1;
+    }
+    let lower = html[..end].to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    while let Some(pos) = rest.find("<meta") {
+        let after = &rest[pos + 5..];
+        let Some(close) = after.find('>') else {
+            break;
+        };
+        if after[..close].contains("charset") {
+            return true;
+        }
+        rest = &after[close + 1..];
+    }
+    false
+}
+
 /// Reports a clipboard write's result (`clipboard_write_result`).
 fn clipboard_written(surface: &Rc<Surface>, written: bool) {
     surface.event(
@@ -687,13 +749,7 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
         }
         Command::SetClipboardItem(item) => {
             let pasteboard = NSPasteboard::generalPasteboard();
-            pasteboard.clearContents();
-            // SAFETY: immutable AppKit constants.
-            let (string, kind_html) = unsafe { (NSPasteboardTypeString, NSPasteboardTypeHTML) };
-            let mut written = pasteboard.setString_forType(&NSString::from_str(&item.text), string);
-            if let Some(html) = &item.html {
-                written &= pasteboard.setString_forType(&NSString::from_str(html), kind_html);
-            }
+            let written = write_pasteboard_item(&pasteboard, &item.text, item.html.as_deref());
             clipboard_written(surface, written);
         }
         Command::ReadClipboard { id, has_only } => read_clipboard(surface, *id, *has_only),
@@ -1643,7 +1699,10 @@ mod tests {
         NSData, NSDictionary, NSPropertyListFormat, NSPropertyListSerialization, NSString,
     };
 
-    use super::{Shows, answered_index, has_pasted_types, next_alone, paste_item, pasted_html};
+    use super::{
+        Shows, answered_index, has_pasted_types, next_alone, paste_item, pasteboard_html,
+        pasted_html, write_pasteboard_item,
+    };
 
     #[test]
     fn alerts_on_their_own_show_one_at_a_time_oldest_first() {
@@ -1827,5 +1886,50 @@ mod tests {
             // SAFETY: NSPasteboard's method; these private test pasteboards are not used again.
             let _: () = unsafe { objc2::msg_send![pb, releaseGlobally] };
         }
+    }
+
+    #[test]
+    fn pasteboard_html_preserves_utf8_for_appkit_receivers() {
+        use objc2::AllocAnyThread;
+        use objc2_app_kit::{
+            NSAttributedStringAppKitDocumentFormats, NSPasteboardTypeHTML, NSPasteboardTypeString,
+        };
+        use objc2_foundation::NSAttributedString;
+
+        let board = NSPasteboard::pasteboardWithUniqueName();
+        let text = "你好世界 hello";
+        let fragment = r#"<p data-pm-slice="1 1 []">你好世界 hello</p>"#;
+        assert!(write_pasteboard_item(&board, text, Some(fragment)));
+
+        // SAFETY: immutable AppKit constants.
+        let (kind_string, kind_html) = unsafe { (NSPasteboardTypeString, NSPasteboardTypeHTML) };
+        assert_eq!(
+            board.stringForType(kind_string).map(|s| s.to_string()),
+            Some(text.to_owned())
+        );
+        let data = board.dataForType(kind_html).expect("HTML pasteboard data");
+        // SAFETY: `data` is valid UTF-8 HTML bytes read from the pasteboard.
+        let decoded = unsafe {
+            NSAttributedString::initWithHTML_documentAttributes(
+                NSAttributedString::alloc(),
+                &data,
+                None,
+            )
+        }
+        .expect("AppKit parses HTML pasteboard data");
+        assert_eq!(decoded.string().to_string().trim_end(), text);
+
+        // Existing charset declarations are not duplicated.
+        let with_meta = r#"<meta charset="utf-8"><p>你好</p>"#;
+        assert_eq!(pasteboard_html(with_meta), with_meta);
+        assert_eq!(
+            pasteboard_html(
+                "<!doctype html><html><head><title>x</title></head><body>你好</body></html>"
+            ),
+            "<!doctype html><html><head><meta charset=\"utf-8\"><title>x</title></head><body>你好</body></html>"
+        );
+
+        // SAFETY: NSPasteboard's method; this private test pasteboard is not used again.
+        let _: () = unsafe { objc2::msg_send![&board, releaseGlobally] };
     }
 }

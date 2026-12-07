@@ -2881,18 +2881,7 @@ pub(crate) fn write_selection(
     }) else {
         return false;
     };
-    board.clearContents();
-    // SAFETY: immutable AppKit constants.
-    let (kind, kind_html) = unsafe {
-        (
-            objc2_app_kit::NSPasteboardTypeString,
-            objc2_app_kit::NSPasteboardTypeHTML,
-        )
-    };
-    board.setString_forType(&objc2_foundation::NSString::from_str(&text), kind);
-    if let Some(html) = html {
-        board.setString_forType(&objc2_foundation::NSString::from_str(&html), kind_html);
-    }
+    crate::system::write_pasteboard_item(board, &text, html.as_deref());
     true
 }
 
