@@ -24,8 +24,10 @@ use nsh_core::{
     keymap::{Key, Keymap, Keystroke, Modifiers},
     platform::Os,
 };
-use objc2::{ProtocolType, msg_send};
-use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSTextInputClient, NSView, NSWindow};
+use objc2::{MainThreadMarker, ProtocolType, msg_send, runtime::Sel, sel};
+use objc2_app_kit::{
+    NSApplication, NSEvent, NSEventModifierFlags, NSMenu, NSTextInputClient, NSView, NSWindow,
+};
 use objc2_foundation::NSObjectProtocol;
 
 use crate::surface::Surface;
@@ -93,6 +95,15 @@ pub(crate) fn pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
         return false;
     }
     let found = table.find_with(window_root, keystroke, focus, event.isARepeat());
+    // When a consuming Edit menu shortcut fires in one of our text views and
+    // the main menu carries that key equivalent, let AppKit dispatch it through
+    // the menu bar so the Edit menu highlights as Command+V does; the text
+    // view's action routes back into `menu_command`.
+    if matches!(found, nsh_core::keymap::KeyMatch::Fire(_))
+        && edit_menu_handles(surface.mtm, &window, keystroke)
+    {
+        return false;
+    }
     if let Some(id) = found.fired() {
         surface.event(
             ROOT_ID,
@@ -101,6 +112,61 @@ pub(crate) fn pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
         );
     }
     found.consumed()
+}
+
+/// The Edit menu action and key equivalent that our text views route back
+/// through [`menu_command`].
+fn edit_menu_shortcut(keystroke: Keystroke) -> Option<(Sel, &'static str)> {
+    let m = keystroke.modifiers;
+    if !m.cmd || m.ctrl || m.alt || m.shift {
+        return None;
+    }
+    match keystroke.key {
+        Key::Char('c') => Some((sel!(copy:), "c")),
+        Key::Char('x') => Some((sel!(cut:), "x")),
+        Key::Char('a') => Some((sel!(selectAll:), "a")),
+        _ => None,
+    }
+}
+
+/// Whether AppKit's main menu can dispatch `keystroke` to `window`'s focused
+/// text view so the Edit menu flashes on the menu bar.
+fn edit_menu_handles(mtm: MainThreadMarker, window: &NSWindow, keystroke: Keystroke) -> bool {
+    let Some((action, key)) = edit_menu_shortcut(keystroke) else {
+        return false;
+    };
+    if !window.isKeyWindow() {
+        return false;
+    }
+    if !window
+        .firstResponder()
+        .is_some_and(|r| crate::text_input::is_text_view(&r))
+    {
+        return false;
+    }
+    let Some(menu) = NSApplication::sharedApplication(mtm).mainMenu() else {
+        return false;
+    };
+    has_menu_shortcut(&menu, action, key, NSEventModifierFlags::Command)
+}
+
+/// Whether `menu` (or a submenu) has an item with `action`, `key` and `mask`.
+fn has_menu_shortcut(menu: &NSMenu, action: Sel, key: &str, mask: NSEventModifierFlags) -> bool {
+    for item in menu.itemArray() {
+        if !item.isHidden()
+            && item.action() == Some(action)
+            && item.keyEquivalent().to_string() == key
+            && item.keyEquivalentModifierMask() == mask
+        {
+            return true;
+        }
+        if let Some(sub) = item.submenu()
+            && has_menu_shortcut(&sub, action, key, mask)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether a consuming binding of `role`'s standard shortcut matches where
@@ -351,6 +417,29 @@ mod tests {
             assert_eq!(super::menu_keystroke(role), Some(bound), "{role:?}");
         }
         assert_eq!(super::menu_keystroke(MenuRole::About), None);
+    }
+
+    #[test]
+    fn edit_menu_shortcuts_match_only_plain_command_copy_cut_select_all() {
+        use nsh_core::{keymap::Keystroke, platform::Os};
+        use objc2::sel;
+
+        let parse = |s| Keystroke::parse(s, Os::MacOs).unwrap();
+        assert_eq!(
+            super::edit_menu_shortcut(parse("cmd+c")),
+            Some((sel!(copy:), "c"))
+        );
+        assert_eq!(
+            super::edit_menu_shortcut(parse("cmd+x")),
+            Some((sel!(cut:), "x"))
+        );
+        assert_eq!(
+            super::edit_menu_shortcut(parse("cmd+a")),
+            Some((sel!(selectAll:), "a"))
+        );
+        assert_eq!(super::edit_menu_shortcut(parse("cmd+v")), None);
+        assert_eq!(super::edit_menu_shortcut(parse("cmd+shift+c")), None);
+        assert_eq!(super::edit_menu_shortcut(parse("ctrl+c")), None);
     }
 
     #[test]

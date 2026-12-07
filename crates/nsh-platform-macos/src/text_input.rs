@@ -1871,6 +1871,14 @@ fn menu_binding(
     crate::keymap::menu_command(&surface, &window, role, run)
 }
 
+/// Whether `responder` is one of NSH's own text views (`TextArea` or
+/// `FieldEditor`), which route `copy:`, `cut:` and `selectAll:` through
+/// [`crate::keymap::menu_command`].
+pub(crate) fn is_text_view(responder: &NSResponder) -> bool {
+    responder.downcast_ref::<TextArea>().is_some()
+        || responder.downcast_ref::<FieldEditor>().is_some()
+}
+
 /// Whether a copy in `text_view` takes the text selected in `surface`
 /// instead: the editor has nothing of its own selected, and the surface
 /// has a selection (an input keeps the focus while text around it is
